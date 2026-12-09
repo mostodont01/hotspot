@@ -13,13 +13,13 @@ at the same time, but only on one channel:
   is on now (2.4 GHz, or 5 GHz channels 36–48 / 149–165; radar (DFS) channels
   are refused). Name and password come from NetworkManager's `Hotspot` profile.
 - `hotspot off` stops it and removes `ap0`.
+- `hotspot follow` restarts it on the new channel when the Wi-Fi moved; the
+  GNOME button runs it whenever the Wi-Fi (re)connects.
+- `hotspot toggle`, `hotspot status`.
 
 Why not NetworkManager for the AP: its wpa_supplicant first switches a new
 interface to client mode, and the card refuses a second client interface
 ("Device or resource busy").
-- `hotspot follow` restarts it on the new channel when the Wi-Fi moved; the
-  GNOME button runs it whenever the Wi-Fi (re)connects.
-- `hotspot toggle`, `hotspot status`.
 
 Check your card first: `iw list` must show a combination with
 `#{ managed } <= 1, #{ AP, ... } <= 1`. Interface names (`wlo1`, `ap0`) and the
