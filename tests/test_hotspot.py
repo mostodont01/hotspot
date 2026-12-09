@@ -1,5 +1,7 @@
+import pytest
+
 import hotspot
-from hotspot import Channel, ap_allowed, parse_active, parse_channel, parse_reg_rules
+from hotspot import Channel, ap_allowed, parse_channel, parse_reg_rules
 
 IW_INFO = """Interface wlo1
 \tifindex 2
@@ -69,59 +71,53 @@ def test_passive_without_concurrent_is_refused():
     assert not ap_allowed(5180, rules)
 
 
-def test_parse_active():
-    out = "Strejda Mára :wlo1\nHotspot:ap0\nweird\\:name:eth0\nlo:lo\n"
-    assert parse_active(out) == {
-        "Strejda Mára ": "wlo1", "Hotspot": "ap0", "weird:name": "eth0", "lo": "lo",
-    }
-
-
 class FakeSystem:
     """Records commands; answers the read-only ones."""
 
-    def __init__(self, wifi_info=IW_INFO, active="Strejda Mára:wlo1\n"):
+    def __init__(self, wifi_info=IW_INFO, creds="otos\nsecret123\n"):
         self.wifi_info = wifi_info
-        self.active = active
+        self.creds = creds
         self.calls = []
 
-    def run(self, *cmd, check=True):
-        self.calls.append(cmd)
+    def run(self, *cmd, check=True, stdin=None):
+        self.calls.append((cmd, stdin))
         if cmd[:3] == ("iw", "dev", "wlo1"):
             return self.wifi_info
         if cmd[:2] == ("iw", "reg"):
             return IW_REG
-        if "--active" in cmd:
-            return self.active
-        if cmd[-1] == "dev":
-            return "wlo1:connected\nap0:disconnected\n"
-        if cmd[:2] == ("nmcli", "--wait"):
-            self.active += "Hotspot:ap0\n"
+        if cmd[:2] == ("nmcli", "-s"):
+            return self.creds
         return ""
+
+    def cmds(self):
+        return [c for c, _ in self.calls]
 
 
 def install(monkeypatch, fake):
     monkeypatch.setattr(hotspot, "run", fake.run)
 
 
-def test_on_uses_wifi_channel(monkeypatch):
+def test_on_uses_wifi_channel_and_profile(monkeypatch):
     fake = FakeSystem()
     install(monkeypatch, fake)
-    assert "channel 1" in hotspot.on()
-    assert ("pkexec", hotspot.HELPER, "add") in fake.calls
-    modify = next(c for c in fake.calls if "modify" in c)
-    assert modify[-6:] == ("connection.interface-name", "ap0",
-                           "802-11-wireless.band", "bg", "802-11-wireless.channel", "1")
+    assert hotspot.on() == "hotspot 'otos' on (channel 1, 2.4 GHz)"
+    cmd, stdin = fake.calls[-1]
+    assert cmd == ("pkexec", hotspot.HELPER, "start", "1")
+    assert stdin == "otos\nsecret123\n"
+
+
+def test_on_5ghz(monkeypatch):
+    fake = FakeSystem(wifi_info="\tchannel 36 (5180 MHz), width: 80 MHz\n")
+    install(monkeypatch, fake)
+    assert hotspot.on().endswith("(channel 36, 5 GHz)")
 
 
 def test_on_refuses_dfs_before_touching_anything(monkeypatch):
     fake = FakeSystem(wifi_info="\tchannel 52 (5260 MHz), width: 80 MHz\n")
     install(monkeypatch, fake)
-    try:
+    with pytest.raises(hotspot.HotspotError, match="DFS"):
         hotspot.on()
-        raise AssertionError("should fail")
-    except hotspot.HotspotError as e:
-        assert "DFS" in str(e)
-    assert not any(c[0] == "pkexec" for c in fake.calls)
+    assert not any(c[0] == "pkexec" for c in fake.cmds())
 
 
 def test_on_without_wifi_uses_default(monkeypatch):
@@ -130,37 +126,42 @@ def test_on_without_wifi_uses_default(monkeypatch):
     assert "channel 6" in hotspot.on()
 
 
-def test_on_cleans_up_on_failure(monkeypatch):
-    fake = FakeSystem()
-
-    def failing(*cmd, check=True):
-        if cmd[:2] == ("nmcli", "--wait"):
-            raise hotspot.HotspotError("boom")
-        return fake.run(*cmd, check=check)
-
-    monkeypatch.setattr(hotspot, "run", failing)
-    try:
+def test_on_without_password(monkeypatch):
+    fake = FakeSystem(creds="otos\n\n")
+    install(monkeypatch, fake)
+    with pytest.raises(hotspot.HotspotError, match="no SSID or password"):
         hotspot.on()
-    except hotspot.HotspotError:
-        pass
-    assert fake.calls[-1] == ("pkexec", hotspot.HELPER, "del")
 
 
 def test_off(monkeypatch):
-    fake = FakeSystem(active="Hotspot:ap0\n")
+    fake = FakeSystem()
     install(monkeypatch, fake)
     assert hotspot.off() == "hotspot off"
-    assert ("nmcli", "con", "down", "Hotspot") in fake.calls
-    assert fake.calls[-1] == ("pkexec", hotspot.HELPER, "del")
+    assert fake.cmds() == [("pkexec", hotspot.HELPER, "stop")]
 
 
 def test_follow_restarts_only_on_change(monkeypatch):
-    fake = FakeSystem(active="Hotspot:ap0\n")
+    fake = FakeSystem()
     install(monkeypatch, fake)
-    monkeypatch.setattr(hotspot, "profile_channel", lambda: 1)
+    monkeypatch.setattr(hotspot, "running_channel", lambda: None)
+    assert hotspot.follow() == "hotspot off"
+    monkeypatch.setattr(hotspot, "running_channel", lambda: 1)
     assert hotspot.follow() == "hotspot on, channel unchanged"
-    monkeypatch.setattr(hotspot, "profile_channel", lambda: 11)
-    assert hotspot.follow().startswith("hotspot on (channel 1")
+    monkeypatch.setattr(hotspot, "running_channel", lambda: 11)
+    assert "channel 1," in hotspot.follow()
+    assert fake.cmds()[-1] == ("pkexec", hotspot.HELPER, "start", "1")
+
+
+def test_running_channel(monkeypatch, tmp_path):
+    state = tmp_path / "channel"
+    monkeypatch.setattr(hotspot, "STATE", str(state))
+    monkeypatch.setattr(hotspot, "AP_IF", "lo")  # an interface that exists
+    assert hotspot.running_channel() is None
+    state.write_text("11\n")
+    assert hotspot.running_channel() == 11
+    assert hotspot.status() == "on (channel 11)"
+    monkeypatch.setattr(hotspot, "AP_IF", "nonexistent0")
+    assert hotspot.status() == "off"
 
 
 def test_main_usage():

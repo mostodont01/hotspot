@@ -1,6 +1,6 @@
 // Quick settings (Super+S) button for `hotspot`: Wi-Fi hotspot next to the
-// normal Wi-Fi. The state comes from NetworkManager, so it also follows
-// `hotspot on/off` typed in a terminal.
+// normal Wi-Fi. "On" = the ap0 interface exists (NetworkManager reports it),
+// so the button also follows `hotspot on/off` typed in a terminal.
 import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -10,7 +10,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {QuickToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-const PROFILE = 'Hotspot';
+const AP_IF = 'ap0';
 const WIFI_IF = 'wlo1';
 const HOTSPOT = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'hotspot']);
 
@@ -34,7 +34,7 @@ class HotspotToggle extends QuickToggle {
                 logError(e, 'hotspot-toggle: no NetworkManager');
                 return;
             }
-            for (const sig of ['active-connection-added', 'active-connection-removed'])
+            for (const sig of ['device-added', 'device-removed'])
                 this._signals.push([this._client, this._client.connect(sig, () => this._sync())]);
             this._watchWifi();
             this._sync();
@@ -42,18 +42,13 @@ class HotspotToggle extends QuickToggle {
     }
 
     _hotspot() {
-        return this._client?.get_active_connections().find(c => c.get_id() === PROFILE) ?? null;
+        return this._client?.get_device_by_iface(AP_IF) ?? null;
     }
 
     _sync() {
-        const ac = this._hotspot();
-        const activating = ac && ac.get_state() !== NM.ActiveConnectionState.ACTIVATED;
-        this.checked = Boolean(ac);
-        this.subtitle = this._busy || activating ? '…' : (ac ? 'On' : null);
-        if (ac && !ac._hotspotWatched) {
-            ac._hotspotWatched = true;
-            ac.connect('notify::state', () => this._sync());
-        }
+        const on = Boolean(this._hotspot());
+        this.checked = on;
+        this.subtitle = this._busy ? '…' : (on ? 'On' : null);
     }
 
     // When the Wi-Fi moves to another network / channel, the hotspot must follow it.

@@ -2,24 +2,25 @@
 """Wi-Fi hotspot that runs next to the normal Wi-Fi connection.
 
 The Intel AX201 allows one station (normal Wi-Fi) plus one access point at the
-same time, but only on one channel. So `hotspot on` creates a second interface
-(ap0) through a small root helper (allowed by polkit without a password),
-points NetworkManager's existing "Hotspot" profile at it and gives it the
-channel the Wi-Fi is on right now.
+same time, but only on one channel. So `hotspot on` asks a small root helper
+(allowed by polkit without a password) to create a second interface (ap0) and
+run hostapd + dnsmasq + NAT on it, on the channel the Wi-Fi is on right now.
+Name and password come from NetworkManager's "Hotspot" profile.
 
     hotspot on | off | toggle | status | follow
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 
 WIFI_IF = "wlo1"
 AP_IF = "ap0"
 PROFILE = "Hotspot"
+STATE = "/run/hotspot/channel"
 HELPER = "/usr/local/libexec/hotspot-iface"
 DEFAULT_CHANNEL = 6  # when the Wi-Fi isn't connected
 
@@ -96,25 +97,14 @@ def ap_allowed(freq: int, rules: list[RegRule]) -> bool:
     return True
 
 
-def parse_active(nmcli_active: str) -> dict[str, str]:
-    """Active connections `NAME:DEVICE` from `nmcli -t -f NAME,DEVICE con show --active`."""
-    out = {}
-    for line in nmcli_active.splitlines():
-        # nmcli -t escapes ':' in values as '\:'
-        parts = re.split(r"(?<!\\):", line)
-        if len(parts) >= 2:
-            out[parts[0].replace("\\:", ":")] = parts[1]
-    return out
-
-
 # ---------------------------------------------------------------- system
 
 
-def run(*cmd: str, check: bool = True) -> str:
-    p = subprocess.run(cmd, capture_output=True, text=True)
+def run(*cmd: str, check: bool = True, stdin: str | None = None) -> str:
+    p = subprocess.run(cmd, capture_output=True, text=True, input=stdin)
     if check and p.returncode != 0:
         msg = (p.stderr or p.stdout).strip()
-        raise HotspotError(f"{' '.join(cmd)}: {msg}")
+        raise HotspotError(msg or f"{' '.join(cmd)} failed")
     return p.stdout
 
 
@@ -122,28 +112,25 @@ def wifi_channel() -> Channel | None:
     return parse_channel(run("iw", "dev", WIFI_IF, "info", check=False))
 
 
-def hotspot_device() -> str | None:
-    return parse_active(run("nmcli", "-t", "-f", "NAME,DEVICE", "con", "show", "--active")).get(PROFILE)
+def running_channel() -> int | None:
+    """Channel of the running hotspot, None when it's off."""
+    if not os.path.exists(f"/sys/class/net/{AP_IF}"):
+        return None
+    try:
+        with open(STATE) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
 
 
-def profile_channel() -> int:
-    out = run("nmcli", "-g", "802-11-wireless.channel", "con", "show", PROFILE)
-    return int(out.strip() or 0)
-
-
-def helper(action: str) -> None:
-    run("pkexec", HELPER, action)
-
-
-def wait_for_device(name: str, timeout: float = 8.0) -> None:
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        for line in run("nmcli", "-t", "-f", "DEVICE,STATE", "dev").splitlines():
-            dev, _, state = line.partition(":")
-            if dev == name and state not in ("unmanaged", "unavailable"):
-                return
-        time.sleep(0.25)
-    raise HotspotError(f"NetworkManager didn't pick up {name}")
+def credentials() -> tuple[str, str]:
+    out = run("nmcli", "-s", "-g", "802-11-wireless.ssid,802-11-wireless-security.psk",
+              "con", "show", PROFILE)
+    lines = out.splitlines()
+    if len(lines) < 2 or not lines[0] or not lines[1]:
+        raise HotspotError(f"NetworkManager profile '{PROFILE}' has no SSID or password "
+                           "(set it once in Settings → Wi-Fi → Turn On Wi-Fi Hotspot)")
+    return lines[0], lines[1]
 
 
 def pick_channel() -> Channel:
@@ -162,41 +149,30 @@ def pick_channel() -> Channel:
 
 def on() -> str:
     ch = pick_channel()
-    helper("add")
-    try:
-        wait_for_device(AP_IF)
-        run("nmcli", "con", "modify", PROFILE,
-            "connection.interface-name", AP_IF,
-            "802-11-wireless.band", ch.band,
-            "802-11-wireless.channel", str(ch.number))
-        run("nmcli", "--wait", "20", "con", "up", PROFILE, "ifname", AP_IF)
-    except Exception:
-        helper("del")
-        raise
-    return f"hotspot on (channel {ch.number}, {'2.4' if ch.band == 'bg' else '5'} GHz)"
+    ssid, psk = credentials()
+    run("pkexec", HELPER, "start", str(ch.number), stdin=f"{ssid}\n{psk}\n")
+    return f"hotspot '{ssid}' on (channel {ch.number}, {'2.4' if ch.band == 'bg' else '5'} GHz)"
 
 
 def off() -> str:
-    if hotspot_device():
-        run("nmcli", "con", "down", PROFILE, check=False)
-    helper("del")
+    run("pkexec", HELPER, "stop")
     return "hotspot off"
 
 
 def follow() -> str:
     """Restart the hotspot if the Wi-Fi moved to another channel."""
-    if not hotspot_device():
+    current = running_channel()
+    if current is None:
         return "hotspot off"
     ch = wifi_channel()
-    if ch is None or ch.number == profile_channel():
+    if ch is None or ch.number == current:
         return "hotspot on, channel unchanged"
-    off()
-    return on()
+    return on()  # the helper stops the old one first
 
 
 def status() -> str:
-    dev = hotspot_device()
-    return f"on ({dev})" if dev else "off"
+    ch = running_channel()
+    return f"on (channel {ch})" if ch else "off"
 
 
 def main(argv: list[str]) -> int:
@@ -204,7 +180,7 @@ def main(argv: list[str]) -> int:
     actions = {
         "on": on,
         "off": off,
-        "toggle": lambda: off() if hotspot_device() else on(),
+        "toggle": lambda: off() if running_channel() else on(),
         "status": status,
         "follow": follow,
     }

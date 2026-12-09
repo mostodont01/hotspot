@@ -1,12 +1,13 @@
 #!/bin/sh
 # Installs hotspot. Run as the normal user; the root part goes through pkexec.
 #   ./install.sh          user part (command + GNOME extension)
-#   ./install.sh --root   root helper + polkit policy (asks for the password)
+#   ./install.sh --root   hostapd + root helper + polkit policy (asks for the password)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 
 if [ "${1:-}" = "--root" ]; then
-    exec pkexec sh -c "install -D -m 0755 -o root -g root '$here/root/hotspot-iface' /usr/local/libexec/hotspot-iface &&
+    exec pkexec sh -c "(command -v hostapd >/dev/null || apt-get install -y hostapd) &&
+        systemctl disable --now hostapd.service 2>/dev/null; install -D -m 0755 -o root -g root '$here/root/hotspot-iface' /usr/local/libexec/hotspot-iface &&
         install -D -m 0644 -o root -g root '$here/root/cz.otos.hotspot.policy' /usr/share/polkit-1/actions/cz.otos.hotspot.policy"
 fi
 

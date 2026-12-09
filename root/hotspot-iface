@@ -1,28 +1,124 @@
 #!/bin/sh
-# Root helper for `hotspot`: adds or removes the access-point interface ap0
-# next to wlo1. Installed to /usr/local/libexec, run through pkexec
-# (polkit policy cz.otos.hotspot.iface lets the logged-in user run it).
-# Takes only "add" or "del"; interface names are fixed.
+# Root helper for `hotspot`: runs the access point on a second interface (ap0)
+# next to wlo1 with hostapd, plus DHCP/DNS (dnsmasq) and NAT to the internet.
+# Installed to /usr/local/libexec, run through pkexec (polkit policy
+# cz.otos.hotspot.iface lets the logged-in user run it without a password).
+#
+#   hotspot-iface start CHANNEL   (stdin: line 1 = SSID, line 2 = password)
+#   hotspot-iface stop
+#   hotspot-iface status          (prints "on CHANNEL" or "off")
+#
+# NetworkManager can't be used for the AP itself: its wpa_supplicant first
+# switches a new interface to client mode, which the card refuses while wlo1
+# is a client ("Device or resource busy").
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
 WIFI_IF=wlo1
 AP_IF=ap0
+NET=10.42.0
+RUN=/run/hotspot
+COUNTRY=CZ
 
-case "${1:-}" in
-add)
-    [ -e "/sys/class/net/$AP_IF" ] && exit 0
+fw() { # fw -I|-D: add or remove the firewall rules (ufw drops forwarding)
+    for rule in \
+        "filter INPUT -i $AP_IF -p udp --dport 67 -j ACCEPT" \
+        "filter INPUT -i $AP_IF -p udp --dport 53 -j ACCEPT" \
+        "filter INPUT -i $AP_IF -p tcp --dport 53 -j ACCEPT" \
+        "filter FORWARD -i $AP_IF -s $NET.0/24 -j ACCEPT" \
+        "filter FORWARD -o $AP_IF -d $NET.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" \
+        "nat POSTROUTING -s $NET.0/24 ! -o $AP_IF -j MASQUERADE"; do
+        table=${rule%% *}
+        spec=${rule#* }
+        # shellcheck disable=SC2086
+        if iptables -t "$table" -C $spec 2>/dev/null; then
+            [ "$1" = -D ] && iptables -t "$table" -D $spec
+        else
+            [ "$1" = -I ] && iptables -t "$table" -I $spec
+        fi
+    done
+    return 0
+}
+
+kill_pid() {
+    [ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null || true
+    rm -f "$1"
+}
+
+stop() {
+    kill_pid "$RUN/dnsmasq.pid"
+    kill_pid "$RUN/hostapd.pid"
+    fw -D
+    if [ -e "/sys/class/net/$AP_IF" ]; then iw dev "$AP_IF" del; fi
+    rm -rf "$RUN"
+}
+
+start() {
+    channel=$1
+    case "$channel" in ''|*[!0-9]*) echo "bad channel" >&2; exit 2 ;; esac
+    IFS= read -r ssid || true
+    IFS= read -r psk || true
+    [ -n "$ssid" ] && [ "${#ssid}" -le 32 ] || { echo "bad SSID" >&2; exit 2; }
+    [ "${#psk}" -ge 8 ] && [ "${#psk}" -le 63 ] || { echo "password must be 8-63 characters" >&2; exit 2; }
+
+    stop
+    mkdir -m 755 "$RUN"
+
     mac=$(cat "/sys/class/net/$WIFI_IF/address")
     # same MAC with the "locally administered" bit set, so it differs from wlo1
     first=$(printf '%02x' $(( 0x${mac%%:*} | 0x02 )))
     [ "$first" = "${mac%%:*}" ] && first=$(printf '%02x' $(( 0x${mac%%:*} ^ 0x04 )))
     iw dev "$WIFI_IF" interface add "$AP_IF" type __ap addr "$first:${mac#*:}"
-    ;;
-del)
-    [ -e "/sys/class/net/$AP_IF" ] || exit 0
-    iw dev "$AP_IF" del
+    nmcli device set "$AP_IF" managed no 2>/dev/null || true
+
+    if [ "$channel" -le 14 ]; then mode=g; else mode=a; fi
+    ssid_hex=$(printf '%s' "$ssid" | od -An -tx1 | tr -d ' \n')
+    cat > "$RUN/hostapd.conf" <<EOF
+interface=$AP_IF
+driver=nl80211
+ssid2=$ssid_hex
+country_code=$COUNTRY
+hw_mode=$mode
+channel=$channel
+ieee80211n=1
+wmm_enabled=1
+auth_algs=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$psk
+EOF
+    if ! hostapd -B -P "$RUN/hostapd.pid" "$RUN/hostapd.conf" > "$RUN/hostapd.log" 2>&1; then
+        cat "$RUN/hostapd.log" >&2
+        stop
+        exit 1
+    fi
+    echo "$channel" > "$RUN/channel"
+    chmod 644 "$RUN/channel"  # `hotspot status` reads it without root
+
+    ip addr add "$NET.1/24" dev "$AP_IF"
+    ip link set "$AP_IF" up
+    dnsmasq --conf-file=/dev/null --interface="$AP_IF" --bind-interfaces \
+        --except-interface=lo --no-resolv --server=127.0.0.53 \
+        --dhcp-range="$NET.10,$NET.254,12h" --dhcp-leasefile="$RUN/leases" \
+        --pid-file="$RUN/dnsmasq.pid"
+    sysctl -q -w net.ipv4.ip_forward=1
+    fw -I
+}
+
+case "${1:-}" in
+start) start "${2:-}" ;;
+stop) stop ;;
+status)
+    if [ -f "$RUN/hostapd.pid" ] && kill -0 "$(cat "$RUN/hostapd.pid")" 2>/dev/null; then
+        echo "on $(cat "$RUN/channel")"
+    else
+        echo off
+    fi
     ;;
 *)
-    echo "usage: hotspot-iface add|del" >&2
+    echo "usage: hotspot-iface start CHANNEL | stop | status" >&2
     exit 2
     ;;
 esac
