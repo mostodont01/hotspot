@@ -8,7 +8,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1:-}" = "--root" ]; then
     exec pkexec sh -c "(command -v hostapd >/dev/null || apt-get install -y hostapd) &&
         systemctl disable --now hostapd.service 2>/dev/null; install -D -m 0755 -o root -g root '$here/root/hotspot-iface' /usr/local/libexec/hotspot-iface &&
-        install -D -m 0644 -o root -g root '$here/root/cz.otos.hotspot.policy' /usr/share/polkit-1/actions/cz.otos.hotspot.policy"
+        install -D -m 0644 -o root -g root '$here/root/cz.otos.hotspot.policy' /usr/share/polkit-1/actions/cz.otos.hotspot.policy &&
+        install -D -m 0644 -o root -g root '$here/root/90-hotspot-ap0.conf' /etc/NetworkManager/conf.d/90-hotspot-ap0.conf &&
+        nmcli general reload conf"
 fi
 
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/gnome-shell/extensions"
