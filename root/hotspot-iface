@@ -1,0 +1,28 @@
+#!/bin/sh
+# Root helper for `hotspot`: adds or removes the access-point interface ap0
+# next to wlo1. Installed to /usr/local/libexec, run through pkexec
+# (polkit policy cz.otos.hotspot.iface lets the logged-in user run it).
+# Takes only "add" or "del"; interface names are fixed.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+WIFI_IF=wlo1
+AP_IF=ap0
+
+case "${1:-}" in
+add)
+    [ -e "/sys/class/net/$AP_IF" ] && exit 0
+    mac=$(cat "/sys/class/net/$WIFI_IF/address")
+    # same MAC with the "locally administered" bit set, so it differs from wlo1
+    first=$(printf '%02x' $(( 0x${mac%%:*} | 0x02 )))
+    [ "$first" = "${mac%%:*}" ] && first=$(printf '%02x' $(( 0x${mac%%:*} ^ 0x04 )))
+    iw dev "$WIFI_IF" interface add "$AP_IF" type __ap addr "$first:${mac#*:}"
+    ;;
+del)
+    [ -e "/sys/class/net/$AP_IF" ] || exit 0
+    iw dev "$AP_IF" del
+    ;;
+*)
+    echo "usage: hotspot-iface add|del" >&2
+    exit 2
+    ;;
+esac

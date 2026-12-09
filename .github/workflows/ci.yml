@@ -1,0 +1,14 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest && pytest -q
+      - run: shellcheck root/hotspot-iface install.sh
+      - run: xmllint --noout root/cz.otos.hotspot.policy || (sudo apt-get install -y libxml2-utils && xmllint --noout root/cz.otos.hotspot.policy)
+      - run: node --check extension/hotspot-toggle@otos/extension.js

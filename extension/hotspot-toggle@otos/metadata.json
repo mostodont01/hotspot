@@ -1,0 +1,7 @@
+{
+  "uuid": "hotspot-toggle@otos",
+  "name": "Hotspot Toggle",
+  "description": "Quick settings button for a Wi-Fi hotspot that runs next to the normal Wi-Fi (uses the `hotspot` command).",
+  "shell-version": ["48", "49", "50"],
+  "url": "https://github.com/mostodont01/hotspot"
+}
