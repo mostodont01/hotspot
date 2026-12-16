@@ -16,6 +16,18 @@ fi
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/gnome-shell/extensions"
 ln -sfn "$here/hotspot.py" "$HOME/.local/bin/hotspot"
 ln -sfn "$here/extension/hotspot-toggle@otos" "$HOME/.local/share/gnome-shell/extensions/hotspot-toggle@otos"
-gnome-extensions enable hotspot-toggle@otos 2>/dev/null ||
-    echo "Log out and back in, then: gnome-extensions enable hotspot-toggle@otos"
+# A brand-new extension isn't known to a running Wayland shell, so `enable` fails until the
+# next login. Adding it to the enabled list directly makes it load at that login by itself.
+gnome-extensions enable hotspot-toggle@otos 2>/dev/null || {
+    python3 - <<'PY'
+import ast, subprocess
+uuid = "hotspot-toggle@otos"
+out = subprocess.run(["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
+                     capture_output=True, text=True).stdout.strip().removeprefix("@as ")
+ids = ast.literal_eval(out or "[]")
+if uuid not in ids:
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", str(ids + [uuid])], check=True)
+PY
+    echo "The hotspot button appears after you log out and back in."
+}
 echo "Installed. Root part: ./install.sh --root"
